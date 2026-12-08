@@ -129,19 +129,24 @@ impl SearchState {
         result
     }
 
-    /// Fossick `files` in parallel, then add them in input order with the same
+    /// Fossick the `Left` files in parallel and take each `Right` page as
+    /// already fossicked, then add them in input order with the same
     /// replace-by-URL rule as [`Self::fossick_one`], so the index is the same
-    /// as adding them one at a time. `respond` reads each page before it moves
-    /// into the index; one result per input, in input order.
+    /// as adding them one at a time. `respond` reads each page, and whether it
+    /// was fossicked here, before it moves into the index; one result per
+    /// input, in input order.
     pub fn fossick_batch<R>(
         &mut self,
-        files: Vec<Fossicker>,
-        respond: impl Fn(&FossickedData) -> R,
+        files: Vec<Either<Fossicker, FossickedData>>,
+        respond: impl Fn(&FossickedData, bool) -> R,
     ) -> Vec<Result<R>> {
         let options = &self.options;
-        let parsed: Vec<Result<FossickedData>> = files
+        let parsed: Vec<Result<(FossickedData, bool)>> = files
             .into_par_iter()
-            .map(|f| f.fossick_sync(options))
+            .map(|f| match f {
+                Either::Left(f) => f.fossick_sync(options).map(|data| (data, true)),
+                Either::Right(data) => Ok((data, false)),
+            })
             .collect();
 
         let mut at: HashMap<String, usize> = HashMap::new();
@@ -151,8 +156,8 @@ impl SearchState {
         parsed
             .into_iter()
             .map(|result| {
-                result.map(|data| {
-                    let response = respond(&data);
+                result.map(|(data, fossicked)| {
+                    let response = respond(&data, fossicked);
                     match at.get(&data.url) {
                         Some(&i) => self.fossicked_pages[i] = data,
                         None => {

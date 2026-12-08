@@ -39,7 +39,7 @@ use rust_patch::Patch;
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
 use crate::{
-    fossick::{parser::DomParserResult, Fossicker},
+    fossick::{parser::DomParserResult, FossickedData, Fossicker},
     options::PagefindServiceConfig,
     PagefindInboundConfig, SearchOptions, SearchState,
 };
@@ -49,6 +49,22 @@ pub struct IndexedFileResponse {
     pub page_word_count: u32,
     pub page_url: String,
     pub page_meta: BTreeMap<String, String>,
+}
+
+/// One page as Pagefind parsed it, kept so that a later index can take the
+/// page without parsing its HTML again. The same HTML parses to the same
+/// record under the same options and Pagefind version; the caller keys it on
+/// those. Its URL is the one it is added at, so pages that share their HTML
+/// share a record.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct PageRecord(FossickedData);
+
+/// A page for [`PagefindIndex::add_pages`]: `(source_path, url, _)`, as for
+/// [`PagefindIndex::add_html_file`].
+pub enum Page {
+    Html(Option<String>, Option<String>, String),
+    /// A page parsed before, standing for the HTML it was parsed from.
+    Record(Option<String>, Option<String>, PageRecord),
 }
 
 pub struct PagefindIndex {
@@ -113,29 +129,47 @@ impl PagefindIndex {
         })
     }
 
-    /// Add several HTML files that aren't on disk, parsing them in parallel.
-    /// The index is the same as calling [`Self::add_html_file`] for each in
-    /// order, and the result for each file comes back in that order.
-    ///
-    /// # Arguments
-    /// * `files` - `(source_path, url, content)` for each file, as for `add_html_file`.
-    pub async fn add_html_files(
+    /// Add several pages that aren't on disk, parsing the HTML ones in
+    /// parallel. The index is the same as calling [`Self::add_html_file`] for
+    /// each in order, a record standing for the HTML it was parsed from, and
+    /// the result for each page comes back in that order, with the record of
+    /// each page parsed here.
+    pub async fn add_pages(
         &mut self,
-        files: Vec<(Option<String>, Option<String>, String)>,
-    ) -> Result<Vec<Result<IndexedFileResponse>>> {
-        let named: Vec<bool> = files.iter().map(|(path, url, _)| path.is_some() || url.is_some()).collect();
-        let valid: Vec<Fossicker> = files
-            .into_iter()
-            .filter(|(path, url, _)| path.is_some() || url.is_some())
-            .map(|(path, url, content)| Fossicker::new_synthetic(path.map(PathBuf::from), url, content))
+        pages: Vec<Page>,
+    ) -> Result<Vec<Result<(IndexedFileResponse, Option<PageRecord>)>>> {
+        let named: Vec<bool> = pages
+            .iter()
+            .map(|page| !matches!(page, Page::Html(None, None, _) | Page::Record(None, None, _)))
             .collect();
 
         let state = Arc::clone(&self.search_index);
         let mut parsed = tokio::task::spawn_blocking(move || {
-            state.blocking_lock().fossick_batch(valid, |data| IndexedFileResponse {
-                page_word_count: data.fragment.data.word_count as u32,
-                page_url: data.fragment.data.url.clone(),
-                page_meta: data.fragment.data.meta.clone(),
+            let mut state = state.blocking_lock();
+            let options = &state.options;
+            let valid: Vec<_> = pages
+                .into_iter()
+                .filter_map(|page| match page {
+                    Page::Html(None, None, _) | Page::Record(None, None, _) => None,
+                    Page::Html(path, url, content) => Some(either::Either::Left(
+                        Fossicker::new_synthetic(path.map(PathBuf::from), url, content),
+                    )),
+                    Page::Record(path, url, PageRecord(mut data)) => {
+                        data.url = url.unwrap_or_else(|| {
+                            crate::fossick::build_url(&PathBuf::from(path.unwrap()), None, options)
+                        });
+                        data.fragment.data.url = data.url.clone();
+                        Some(either::Either::Right(data))
+                    }
+                })
+                .collect();
+            state.fossick_batch(valid, |data, fossicked| {
+                let response = IndexedFileResponse {
+                    page_word_count: data.fragment.data.word_count as u32,
+                    page_url: data.fragment.data.url.clone(),
+                    page_meta: data.fragment.data.meta.clone(),
+                };
+                (response, fossicked.then(|| PageRecord(data.clone())))
             })
         })
         .await
@@ -353,12 +387,12 @@ mod tests {
             serial_results.push(serial.add_html_file(path, url, content).await);
         }
         let mut batch = PagefindIndex::new(None).unwrap();
-        let batch_results = batch.add_html_files(batch_inputs()).await.unwrap();
+        let batch_results = batch.add_pages(html_pages()).await.unwrap();
 
         assert_eq!(serial_results.len(), batch_results.len());
         for (a, b) in serial_results.iter().zip(&batch_results) {
             match (a, b) {
-                (Ok(a), Ok(b)) => {
+                (Ok(a), Ok((b, _))) => {
                     assert_eq!(a.page_url, b.page_url);
                     assert_eq!(a.page_word_count, b.page_word_count);
                 }
@@ -367,6 +401,38 @@ mod tests {
             }
         }
         assert_eq!(bundle(&mut serial).await, bundle(&mut batch).await);
+    }
+
+    fn html_pages() -> Vec<Page> {
+        batch_inputs().into_iter().map(|(path, url, content)| Page::Html(path, url, content)).collect()
+    }
+
+    /// Records kept from one index and read back build the bundle a parse of
+    /// every page builds. Two pages share their HTML, and each record serves
+    /// at the page it is added for, so the twins' records are swapped.
+    #[tokio::test]
+    async fn records_build_the_same_bundle_as_parsing_the_html() {
+        let shared = "<html lang=\"en\"><body><p>same words twice</p></body></html>".to_string();
+        let mut inputs: Vec<_> = batch_inputs().into_iter().filter(|(path, url, _)| path.is_some() || url.is_some()).collect();
+        inputs.push((Some("twin-a/index.html".into()), None, shared.clone()));
+        inputs.push((Some("twin-b/index.html".into()), None, shared));
+
+        let mut parsed = PagefindIndex::new(None).unwrap();
+        let html = inputs.iter().cloned().map(|(path, url, content)| Page::Html(path, url, content)).collect();
+        let mut stored: Vec<Vec<u8>> = parsed.add_pages(html).await.unwrap().into_iter()
+            .map(|result| serde_json::to_vec(&result.unwrap().1.expect("a parsed page has a record")).unwrap())
+            .collect();
+        let last = stored.len() - 1;
+        stored.swap(last - 1, last);
+
+        let mut replayed = PagefindIndex::new(None).unwrap();
+        let records = inputs.iter().zip(stored).map(|((path, url, _), stored)| {
+            Page::Record(path.clone(), url.clone(), serde_json::from_slice(&stored).unwrap())
+        });
+        for result in replayed.add_pages(records.collect()).await.unwrap() {
+            assert!(result.unwrap().1.is_none(), "a record is not parsed again");
+        }
+        assert_eq!(bundle(&mut parsed).await, bundle(&mut replayed).await);
     }
 
     /// The bundle's bytes as Pagefind 1.6.0 writes them, compressing each file
