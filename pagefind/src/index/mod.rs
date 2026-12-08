@@ -47,7 +47,7 @@ enum SortType {
 /// Results from processing a single page in parallel.
 /// Contains the word map, filter entries, and encoded page data for one page.
 struct PageProcessingResult {
-    word_map: HashMap<String, PackedWord>,
+    word_shards: Vec<Vec<(String, PackedWord)>>,
     filter_entries: Vec<(String, String, usize)>, // (filter, value, page_number)
     encoded_page: IntermediaryPageData,
 }
@@ -74,7 +74,6 @@ pub async fn build_indexes(
             - Sort the `pages` array and output the page numbers to `alternate_sorts`
     */
 
-    let mut word_map: HashMap<String, PackedWord> = HashMap::new();
     let mut filter_map: HashMap<String, HashMap<String, Vec<usize>>> = HashMap::new();
     let mut fragment_hashes: HashMap<String, IntermediaryPageData> = HashMap::new();
     let mut fragments: Vec<(usize, (String, IntermediaryPageData))> = Vec::new();
@@ -314,8 +313,14 @@ pub async fn build_indexes(
                 encoded_data,
             };
 
+            let mut word_shards: Vec<Vec<(String, PackedWord)>> =
+                (0..WORD_SHARDS).map(|_| Vec::new()).collect();
+            for (word, packed) in local_word_map {
+                word_shards[word_shard(&word)].push((word, packed));
+            }
+
             PageProcessingResult {
-                word_map: local_word_map,
+                word_shards,
                 filter_entries,
                 encoded_page,
             }
@@ -323,30 +328,15 @@ pub async fn build_indexes(
         .collect();
 
     // Merge results sequentially
+    // Words go to shards by hash, so each shard merges on its own thread.
+    // Within a shard pages arrive in page order, which keeps every word's
+    // page list sorted by page number.
+    let mut shard_inputs: Vec<Vec<Vec<(String, PackedWord)>>> = (0..WORD_SHARDS)
+        .map(|_| Vec::with_capacity(page_results.len()))
+        .collect();
     for result in page_results {
-        // Merge word maps using Entry API to avoid unnecessary clones
-        for (word, packed) in result.word_map {
-            match word_map.entry(word) {
-                hashbrown::hash_map::Entry::Occupied(mut entry) => {
-                    let existing = entry.get_mut();
-                    existing.pages.extend(packed.pages); // Move, not clone
-                                                         // Merge additional_variants
-                    for variant in packed.additional_variants {
-                        if let Some(existing_variant) = existing
-                            .additional_variants
-                            .iter_mut()
-                            .find(|v| v.form == variant.form)
-                        {
-                            existing_variant.pages.extend(variant.pages);
-                        } else {
-                            existing.additional_variants.push(variant);
-                        }
-                    }
-                }
-                hashbrown::hash_map::Entry::Vacant(entry) => {
-                    entry.insert(packed);
-                }
-            }
+        for (shard, words) in shard_inputs.iter_mut().zip(result.word_shards) {
+            shard.push(words);
         }
 
         // Merge filter entries using or_default for cleaner code
@@ -382,13 +372,13 @@ pub async fn build_indexes(
         fragment_hashes.insert(short_hash.to_string(), encoded_page);
     }
 
-    // Sort pages within each word by page_number to maintain correct order after parallel processing
-    for packed_word in word_map.values_mut() {
-        packed_word.pages.sort_by_key(|p| p.page_number);
-        for variant in &mut packed_word.additional_variants {
-            variant.pages.sort_by_key(|p| p.page_number);
-        }
-    }
+    let word_map: HashMap<String, PackedWord> = shard_inputs
+        .into_par_iter()
+        .map(merge_word_shard)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .flatten()
+        .collect();
 
     fragments.extend(
         fragment_hashes
@@ -635,6 +625,42 @@ fn positions_to_packed_page(mut positions: Vec<FossickedWord>, page_number: usiz
     }
 }
 
+const WORD_SHARDS: usize = 64;
+
+/// A fixed hash, so a word lands in the same shard for every page.
+fn word_shard(word: &str) -> usize {
+    use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+    (BuildHasherDefault::<DefaultHasher>::default().hash_one(word) % WORD_SHARDS as u64) as usize
+}
+
+/// Merges one shard's words, given per page in page order.
+fn merge_word_shard(pages: Vec<Vec<(String, PackedWord)>>) -> HashMap<String, PackedWord> {
+    let mut word_map: HashMap<String, PackedWord> = HashMap::new();
+    for (word, packed) in pages.into_iter().flatten() {
+        match word_map.entry(word) {
+            hashbrown::hash_map::Entry::Occupied(mut entry) => {
+                let existing = entry.get_mut();
+                existing.pages.extend(packed.pages);
+                for variant in packed.additional_variants {
+                    if let Some(existing_variant) = existing
+                        .additional_variants
+                        .iter_mut()
+                        .find(|v| v.form == variant.form)
+                    {
+                        existing_variant.pages.extend(variant.pages);
+                    } else {
+                        existing.additional_variants.push(variant);
+                    }
+                }
+            }
+            hashbrown::hash_map::Entry::Vacant(entry) => {
+                entry.insert(packed);
+            }
+        }
+    }
+    word_map
+}
+
 fn chunk_index(word_map: HashMap<String, PackedWord>, chunk_size: usize) -> Vec<Vec<PackedWord>> {
     // Accumulate into HashMap for O(1) inserts, then sort once before encoding
     // to produce a stable hash without paying BTreeMap's per-insert overhead.
@@ -642,7 +668,7 @@ fn chunk_index(word_map: HashMap<String, PackedWord>, chunk_size: usize) -> Vec<
         .into_iter()
         .map(|(_, w)| w)
         .collect::<Vec<PackedWord>>();
-    words.sort_by_key(|w| w.word.clone());
+    words.sort_unstable_by(|a, b| a.word.cmp(&b.word));
 
     let mut index_chunks = Vec::new();
 
@@ -658,8 +684,7 @@ fn chunk_index(word_map: HashMap<String, PackedWord>, chunk_size: usize) -> Vec<
             + word.additional_variants.len();
         index_chunk.push(word);
         if index_chunk_size >= chunk_size {
-            index_chunks.push(index_chunk.clone());
-            index_chunk.clear();
+            index_chunks.push(std::mem::take(&mut index_chunk));
             index_chunk_size = 0;
         }
     }
